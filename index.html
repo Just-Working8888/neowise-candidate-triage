@@ -8,7 +8,10 @@
     body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
     textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
     button { padding: .4rem .8rem; font: inherit; }
-    pre { white-space: pre-wrap; }
+    #notice { margin: 1rem 0; }
+    #notice[data-kind="warning"]:not(:empty) { padding: .75rem 1rem; border: 1px solid #e0a43a; border-radius: .375rem; background: #fff6e5; }
+    #draft { margin: 0; padding: .75rem 1rem; border-radius: .375rem; background: #f3f4f6; white-space: pre-wrap; font: inherit; }
+    .hint { color: #555; font-size: .875rem; }
   </style>
 </head>
 <body>
@@ -18,18 +21,80 @@
     <textarea id="message" rows="4"></textarea>
     <button type="submit">Разобрать заявку</button>
   </form>
-  <pre id="result" aria-live="polite"></pre>
+  <p id="notice" role="status" aria-live="polite"></p>
+  <section id="result" hidden>
+    <p>Тема: <strong id="topic"></strong></p>
+    <p>Черновик ответа:</p>
+    <pre id="draft"></pre>
+    <p class="hint">Это черновик от AI. Проверьте его перед отправкой клиенту.</p>
+  </section>
   <script type="module">
+    const TOPIC_LABELS = { delivery: "Доставка", pricing: "Цена и стоимость", other: "Другое" };
+    const MESSAGES = {
+      loading: "Разбираем заявку…",
+      empty: "Введите текст заявки.",
+      manual: "AI не смог надёжно разобрать эту заявку. Разберите её вручную: определите тему и подготовьте ответ сами.",
+      unavailable: "Сервис разбора сейчас недоступен. Разберите заявку вручную.",
+    };
+    const REQUEST_TIMEOUT_MS = 5000;
+
     const form = document.querySelector("form");
+    const message = document.querySelector("#message");
+    const button = form.querySelector("button");
+    const notice = document.querySelector("#notice");
     const result = document.querySelector("#result");
+    const topic = document.querySelector("#topic");
+    const draft = document.querySelector("#draft");
+
+    // Каждый вызов перезаписывает все поля, поэтому прошлый черновик не остаётся на экране.
+    function render({ text = "", kind = "info", reply = null } = {}) {
+      notice.textContent = text;
+      notice.dataset.kind = kind;
+      topic.textContent = reply ? TOPIC_LABELS[reply.topic] : "";
+      draft.textContent = reply ? reply.draft : "";
+      result.hidden = !reply;
+    }
+
+    function isReady(body) {
+      return body?.status === "ready"
+        && Object.hasOwn(TOPIC_LABELS, body.topic)
+        && typeof body.draft === "string"
+        && body.draft.trim() !== "";
+    }
+
+    async function requestTriage(text) {
+      try {
+        const response = await fetch("/api/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+        const body = await response.json();
+        if (response.ok && isReady(body)) return { reply: { topic: body.topic, draft: body.draft } };
+        if (body?.status === "invalid_input") return { text: MESSAGES.empty, kind: "warning" };
+        if (body?.status === "manual_review") return { text: MESSAGES.manual, kind: "warning" };
+      } catch {
+        // Сеть, таймаут запроса или не-JSON: ниже показываем ручной разбор.
+      }
+      return { text: MESSAGES.unavailable, kind: "warning" };
+    }
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const reply = await fetch("/api/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: document.querySelector("#message").value }),
-      });
-      result.textContent = JSON.stringify(await reply.json(), null, 2);
+      const text = message.value.trim();
+      if (!text) {
+        render({ text: MESSAGES.empty, kind: "warning" });
+        message.focus();
+        return;
+      }
+      render({ text: MESSAGES.loading });
+      button.disabled = true;
+      try {
+        render(await requestTriage(text));
+      } finally {
+        button.disabled = false;
+      }
     });
   </script>
 </body>
